@@ -19,3 +19,11 @@ test('overflow refuses instead of truncating either current text or candidate',(
  assert.equal(appendCandidate('甲'.repeat(23997),'乙').length,24000);
  assert.throws(()=>appendCandidate('甲'.repeat(23998),'乙'),/不会截断/);
 });
+test('team wording is staged with provenance and rejected candidates cannot be staged',()=>{
+ const event={group:'findings',index:0,status:'confirmed',text:'团队调整后的有限表述',note:'仅对应甲的经历',actor:'小组',created_at:'2026-12-10'};
+ const decided={...result,decisions:[event]};
+ const block=candidateBlock(project,decided,'findings',item);
+ for(const value of ['团队确认采用','仍需报告复核',event.text,event.note,'原话','不代表总体'])assert.ok(block.includes(value));
+ assert.throws(()=>candidateBlock(project,{...decided,decisions:[event,{...event,status:'rejected'}]},'findings',item),/暂不采用/);
+ assert.ok(candidateBlock(project,{...decided,decisions:[event,{...event,status:'pending'}]},'findings',item).includes('待核对'));
+});
