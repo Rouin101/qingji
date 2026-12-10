@@ -11,11 +11,12 @@ from core.question_synthesis import synthesis_context,validate_analysis
 from core.review import ReviewError
 
 MAX_ANALYSES=20
+MAX_DECISIONS=100
 
 
 def validate_snapshot(value):
     v=copy.deepcopy(value)
-    if not isinstance(v,dict) or set(v)!={'id','created_at','imported','context','result'}:
+    if not isinstance(v,dict) or set(v) not in ({'id','created_at','imported','context','result'},{'id','created_at','imported','context','result','decisions'}):
         raise ReviewError('阶段分析历史结构不完整。')
     if not isinstance(v['id'],str) or not re.fullmatch('[a-f0-9]{32}',v['id']) or type(v['imported']) is not bool:
         raise ReviewError('阶段分析历史标识无效。')
@@ -48,6 +49,22 @@ def validate_snapshot(value):
     if type(r['material_count']) is not int or r['material_count']!=len({x['material_id'] for x in c['records']}) or type(r['changed_sources']) is not bool or r['changed_sources']!=any(x['source_changed'] for x in c['records']):raise ReviewError('阶段分析历史来源范围不匹配。')
     if len(json.dumps(r['analysis'],ensure_ascii=False))>24000:raise ReviewError('阶段分析历史结果过长。')
     r['analysis']=validate_analysis(r['analysis'],c)
+    if 'decisions' in v:
+        from core.collaboration import declared_actor
+        from core.lifecycle import txt
+        events=v['decisions']
+        if not isinstance(events,list) or not 1<=len(events)<=MAX_DECISIONS:raise ReviewError('阶段分析处理记录数量无效。')
+        for event in events:
+            if not isinstance(event,dict) or set(event)!={'group','index','status','text','note','actor','created_at'}:raise ReviewError('阶段分析处理记录结构无效。')
+            group=event['group'];index=event['index']
+            if not isinstance(group,str) or group not in ('findings','differences','questions') or type(index) is not int or not 0<=index<len(r['analysis'][group]):raise ReviewError('处理记录无法对应分析候选。')
+            if event['status'] not in ('pending','confirmed','rejected'):raise ReviewError('分析处理状态无效。')
+            event['text']=txt(event['text'],'团队表述',800,True)
+            event['note']=txt(event['note'],'处理说明',1000,True)
+            event['actor']=declared_actor(event['actor'])
+            try:
+                if not isinstance(event['created_at'],str) or datetime.fromisoformat(event['created_at']).tzinfo is None:raise ValueError()
+            except (TypeError,ValueError):raise ReviewError('分析处理时间无效。')
     return v
 
 
@@ -85,8 +102,41 @@ def history(store,project_id,question_id):
         result.append({**r,'version':p['version'] if current else r['version'],'source_version':r['version'],
                        'history_id':snapshot['id'],'created_at':snapshot['created_at'],'current':current,
                        'imported':snapshot['imported'],'source_question':snapshot['context']['question'],
-                       'source_records':snapshot['context']['records']})
+                       'source_records':snapshot['context']['records'],'decisions':snapshot.get('decisions',[])})
     return {'version':p['version'],'history':result}
+
+
+def decide_analysis(store,project_id,version,body,actor=''):
+    """Append a decision and bump project version in one transaction; never replace AI text."""
+    from core.collaboration import declared_actor,record_activity,migrate
+    from core.lifecycle import txt
+    ident=body.get('history_id')
+    if not isinstance(ident,str):raise ReviewError('请选择当前分析。')
+    with closing(store.connect()) as db,db:
+        db.execute('BEGIN IMMEDIATE')
+        row=db.execute('SELECT data FROM projects WHERE id=?',(project_id,)).fetchone()
+        if not row:raise ReviewError('找不到这个实践项目。')
+        p=migrate(json.loads(row[0]))
+        if type(version) is not int or version!=p['version']:raise ProjectConflict('项目已更新，请保留草稿，重新核对后处理。')
+        if p.get('archived'):raise ReviewError('请先恢复进行中的项目再处理发现。')
+        row=db.execute('SELECT data FROM analyses WHERE project_id=? AND id=?',(project_id,ident)).fetchone()
+        if not row:raise ReviewError('这份分析已不存在，请刷新项目。')
+        snapshot=validate_snapshot(json.loads(row[0]));result=snapshot['result']
+        _,fingerprint=synthesis_context(p,result['question_id'])
+        if snapshot['imported'] or result['fingerprint']!=fingerprint:raise ReviewError('分析来源范围已变化或来自交接副本，请重新生成后处理。')
+        events=snapshot.get('decisions',[])
+        if type(body.get('decision_version')) is not int or body['decision_version']!=len(events):raise ProjectConflict('分析处理记录已更新，请重新打开后核对。')
+        if len(events)>=MAX_DECISIONS:raise ReviewError('本次分析已保留100条处理记录，请下载留存后生成新分析；不会淘汰记录。')
+        event={'group':body.get('group'),'index':body.get('index'),'status':body.get('status'),
+               'text':txt(body.get('text'),'团队表述',800,True),'note':txt(body.get('note'),'处理说明',1000,True),
+               'actor':declared_actor(actor),'created_at':now()}
+        snapshot['decisions']=[*events,event]
+        snapshot=validate_snapshot(snapshot)
+        p['version']+=1;p['updated_at']=event['created_at']
+        record_activity(p,'analysis_decision',actor,p['updated_at'],'记录阶段分析候选的团队取舍；不等于事实认证')
+        db.execute('UPDATE analyses SET data=? WHERE id=? AND project_id=?',(json.dumps(snapshot,ensure_ascii=False),ident,project_id))
+        db.execute('UPDATE projects SET data=? WHERE id=?',(json.dumps(p,ensure_ascii=False),project_id))
+    return store.get(project_id)
 
 
 def delete_analysis(store,project_id,history_id):

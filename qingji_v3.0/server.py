@@ -216,6 +216,9 @@ def project_action(body):
     if action=="analysis_delete":
         from core.analysis_history import delete_analysis
         return delete_analysis(STORE,project_id,body.get("history_id"))
+    if action=="analysis_decision":
+        from core.analysis_history import decide_analysis
+        return decide_analysis(STORE,project_id,version,body,actor)
     if action in {"backup_create", "backup_restore", "backup_delete"}:
         from core import project_backups
         if action == "backup_create":
